@@ -901,3 +901,48 @@ class TestStatelessMode:
         root = self._repo()
         r = live.build_live(str(root), scope="lib", time_budget_ms=5000)
         assert sum(r.index.ranks.values()) > 0
+
+
+class TestLineMetrics:
+    """The metric that actually predicts a landed patch (SWE-Explore r=0.95)."""
+
+    def test_span_overlap_and_merge(self):
+        from sightline import lines as L
+        a, b = L.Span("x.ts", 10, 20), L.Span("x.ts", 15, 30)
+        assert a.intersection(b) == 6
+        m = L.merge([a, b])
+        assert len(m) == 1 and (m[0].start, m[0].end) == (10, 30)
+
+    def test_merge_keeps_files_separate(self):
+        from sightline import lines as L
+        m = L.merge([L.Span("a", 1, 5), L.Span("b", 1, 5)])
+        assert len(m) == 2
+
+    def test_emitted_spans_tracks_directory(self):
+        """The map prints a dir header then bare filenames; both must combine."""
+        from sightline import lines as L
+        text = "tests/\n  util.py [356]\n    45: class TestCaseArgs\n\nsrc/\n  x.py [10]\n    3: def f()\n"
+        sp = L.emitted_spans(text)
+        assert ("tests/util.py", 45) in [(s.path, s.start) for s in sp]
+        assert ("src/x.py", 3) in [(s.path, s.start) for s in sp]
+
+    def test_score_rewards_on_target_lines(self):
+        from sightline import lines as L
+        needed = [L.Span("a.py", 10, 20)]
+        tight = [L.Span("a.py", 10, 20)]
+        loose = [L.Span("a.py", 1, 500)]
+        s_tight = L.score(tight, needed)
+        s_loose = L.score(loose, needed)
+        assert s_tight.line_recall == 1.0
+        assert s_loose.line_recall == 1.0
+        # same recall, but dumping the whole file must score worse on efficiency
+        assert s_tight.context_efficiency > s_loose.context_efficiency
+
+    def test_hit_file_can_be_high_while_recall_is_zero(self):
+        """The exact failure SWE-Explore measured, encoded as a test."""
+        from sightline import lines as L
+        needed = [L.Span("a.py", 300, 320)]
+        emitted = [L.Span("a.py", 1, 40), L.Span("a.py", 100, 140)]
+        s = L.score(emitted, needed)
+        assert s.hit_file == 1.0, "the right file appeared"
+        assert s.line_recall == 0.0, "but none of the right lines did"
