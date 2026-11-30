@@ -842,3 +842,62 @@ class TestReviewerFeedback:
                                 "signature": "export const x = 1", "parent": None})
         assert py.startswith("function "), py
         assert not ts.split(None, 1)[1].startswith("export "), ts
+
+
+class TestStatelessMode:
+    """No-index mode. The honest tradeoff is ranking scope, not speed."""
+
+    def _repo(self):
+        import tempfile
+        from pathlib import Path
+        d = tempfile.mkdtemp()
+        root = Path(d)
+        (root / "lib").mkdir()
+        for i in range(6):
+            (root / "lib" / f"m{i}.ts").write_text(
+                f'import {{ x }} from "./m{(i+1) % 6}";\nexport function fn{i}() {{}}\n')
+        (root / "other").mkdir()
+        (root / "other" / "o.ts").write_text("export function other() {}\n")
+        return root
+
+    def test_live_builds_without_index(self):
+        from sightline import live
+        root = self._repo()
+        r = live.build_live(str(root), time_budget_ms=5000)
+        assert r.files_scanned >= 7
+        assert r.complete is True
+        assert r.index.stats["live"] is True
+
+    def test_live_scoped_touches_only_scope(self):
+        from sightline import live
+        root = self._repo()
+        r = live.build_live(str(root), scope="lib", time_budget_ms=5000)
+        assert all(p.startswith("lib/") for p in r.index.files)
+        assert "other/o.ts" not in r.index.files
+
+    def test_scope_escape_is_rejected(self):
+        from sightline import live
+        root = self._repo()
+        with pytest.raises(ValueError):
+            live.build_live(str(root), scope="../..")
+
+    def test_cap_reports_incomplete(self):
+        """A truncated pass must not look complete."""
+        from sightline import live
+        root = self._repo()
+        r = live.build_live(str(root), max_files=2, time_budget_ms=5000)
+        assert r.complete is False
+        assert "cap" in r.note
+
+    def test_note_names_the_ranking_scope(self):
+        """The limitation must be stated, not implied."""
+        from sightline import live
+        root = self._repo()
+        r = live.build_live(str(root), scope="lib", time_budget_ms=5000)
+        assert "not the whole repository" in r.note
+
+    def test_live_ranks_within_scope(self):
+        from sightline import live
+        root = self._repo()
+        r = live.build_live(str(root), scope="lib", time_budget_ms=5000)
+        assert sum(r.index.ranks.values()) > 0

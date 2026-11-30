@@ -65,6 +65,22 @@ def _load(root: str) -> I.Index:
 
 
 def cmd_map(args) -> int:
+    if args.live:
+        from . import live
+        scope = args.focus[0] if args.focus else None
+        r = live.build_live(args.root, scope=scope,
+                            time_budget_ms=args.time_budget_ms)
+        out = R.render_map(r.index, R.RenderOptions(
+            budget=args.budget, focus=args.focus, max_files=args.max_files))
+        header = (f"# live: {r.files_scanned:,} files in {r.elapsed_ms:.0f} ms, "
+                  f"no index\n")
+        if r.note:
+            header += f"# {r.note}\n"
+        if not r.complete:
+            header += "# INCOMPLETE: this pass was cut short\n"
+        print(header + out, end="")
+        return 0
+
     idx = _load(args.root)
     focus = args.focus or []
     out = R.render_map(idx, R.RenderOptions(budget=args.budget, focus=focus,
@@ -263,6 +279,10 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--budget", type=int, default=8000)
     m.add_argument("--focus", action="append", help="path or dir to bias toward")
     m.add_argument("--max-files", type=int, default=400)
+    m.add_argument("--live", action="store_true",
+                   help="no index: parse the focus scope on demand (fast when scoped)")
+    m.add_argument("--time-budget-ms", type=int, default=4000,
+                   help="with --live, stop and report partial output after this long")
     m.set_defaults(func=cmd_map)
 
     l = add_root(sub.add_parser("list", help="compact complete inventory (beats a listing)"))
