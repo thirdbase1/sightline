@@ -946,3 +946,146 @@ class TestLineMetrics:
         s = L.score(emitted, needed)
         assert s.hit_file == 1.0, "the right file appeared"
         assert s.line_recall == 0.0, "but none of the right lines did"
+
+class TestPR1ReviewFixes:
+    def test_ts_exported_arrow_classified_as_function(self):
+        syms, _, _ = extract.extract_typescript(
+            "export const greet = (name: string) => `hi ${name}`;\n"
+            "export const fetchUser = async (id: string) => ({ id });\n"
+            "export const MAX_RETRIES = 3;\n"
+        )
+        by_name = {s.name: s.kind for s in syms}
+        assert by_name["greet"] == "function"
+        assert by_name["fetchUser"] == "function"
+        assert by_name["MAX_RETRIES"] == "const"
+
+    def test_python_exits_class_scope_and_nested_defs(self):
+        syms, _, _ = extract.extract_python(
+            "class Foo:\n"
+            "    def method(self):\n"
+            "        def helper():\n"
+            "            return 1\n"
+            "        return helper()\n"
+            "    def second(self):\n"
+            "        pass\n"
+            "def top_level():\n"
+            "    pass\n"
+        )
+        by_name = {s.name: s for s in syms}
+        assert by_name["method"].kind == "method"
+        assert by_name["method"].parent == "Foo"
+        assert by_name["helper"].kind == "function"
+        assert by_name["helper"].parent is None
+        assert by_name["second"].kind == "method"
+        assert by_name["second"].parent == "Foo"
+        assert by_name["top_level"].kind == "function"
+        assert by_name["top_level"].parent is None
+
+    def test_kotlin_and_swift_multi_modifier_exported(self):
+        kt_syms, _, _ = extract.extract_kotlin(
+            "private open fun secret() {}\n"
+            "public open fun visible() {}\n"
+            "private sealed class Hidden\n"
+        )
+        kt = {s.name: s.exported for s in kt_syms}
+        assert kt["secret"] is False
+        assert kt["visible"] is True
+        assert kt["Hidden"] is False
+
+        sw_syms, _, _ = extract.extract_swift(
+            "private static func hidden() {}\n"
+            "fileprivate final func localOnly() {}\n"
+            "public static func shown() {}\n"
+            "private final class SecretType {}\n"
+            "fileprivate struct InternalStruct {}\n"
+        )
+        sw = {s.name: s.exported for s in sw_syms}
+        assert sw["hidden"] is False
+        assert sw["localOnly"] is False
+        assert sw["shown"] is True
+        assert sw["SecretType"] is False
+        assert sw["InternalStruct"] is False
+
+    def test_css_extracts_class_selectors(self):
+        syms, _, _ = extract.extract_css(
+            ".button {\n  color: red;\n}\n--brand: #000;\n"
+        )
+        names = {s.name for s in syms}
+        assert ".button" in names
+        assert "--brand" in names
+
+    def test_python_package_import_resolves_init_py(self):
+        class _Info:
+            def __init__(self, path, imports):
+                self.path = path
+                self.imports = imports
+
+        infos = {
+            "pkg/__init__.py": _Info("pkg/__init__.py", []),
+            "app.py": _Info("app.py", ["pkg"]),
+            "pkg/sub/__init__.py": _Info("pkg/sub/__init__.py", []),
+            "pkg/mod.py": _Info("pkg/mod.py", [".sub"]),
+        }
+        g = graph.resolve_imports(infos)
+        assert "pkg/__init__.py" in g.edges.get("app.py", set())
+        assert "pkg/sub/__init__.py" in g.edges.get("pkg/mod.py", set())
+
+    def test_pagerank_preserves_mass_with_missing_focus_keys(self):
+        g = graph.Graph()
+        g.add_edge("a.py", "b.py")
+        g.add_edge("b.py", "c.py")
+        g.add_edge("c.py", "a.py")
+        ranks_missing = graph.pagerank(g, personalization={"nonexistent.py": 1.0})
+        assert abs(sum(ranks_missing.values()) - 1.0) < 1e-6
+
+        ranks_mixed = graph.pagerank(
+            g, personalization={"a.py": 2.0, "nonexistent.py": 10.0}, focus_floor=0.6
+        )
+        assert abs(sum(ranks_mixed.values()) - 1.0) < 1e-6
+        assert ranks_mixed["a.py"] > ranks_mixed["c.py"]
+
+        ranks_all = graph.pagerank(g, personalization={"a.py": 1.0, "b.py": 3.0})
+        assert abs(sum(ranks_all.values()) - 1.0) < 1e-6
+
+    def test_index_save_is_atomic_and_walk_returns_str(self, tmp_path):
+        import typing
+        from sightline import index as I
+
+        assert typing.get_type_hints(I.walk)["return"] == list[str]
+        sample = tmp_path / "mod.py"
+        sample.write_text("def hello():\n    return 1\n", encoding="utf-8")
+        walked = I.walk(str(tmp_path))
+        assert walked and all(isinstance(p, str) for p in walked)
+
+        idx = I.build(str(tmp_path), with_cochange=False)
+        out = tmp_path / ".sightline" / "index.json"
+        idx.save(out)
+        assert out.exists()
+        assert list(out.parent.glob("*.tmp")) == []
+        loaded = I.Index.load(out)
+        assert loaded is not None
+        assert "mod.py" in loaded.files
+
+    def test_index_toggle_verify_hashes_reuses_cache(self, tmp_path):
+        from sightline import index as I
+
+        (tmp_path / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        first = I.build(str(tmp_path), with_cochange=False, verify_hashes=False)
+        assert first.stats["changed"] == 1
+        assert "content_hash" not in first.files["a.py"]
+
+        second = I.build(str(tmp_path), cache=first, with_cochange=False, verify_hashes=True)
+        assert second.stats["changed"] == 1
+        assert "content_hash" in second.files["a.py"]
+        assert second.files["a.py"]["hash"] == first.files["a.py"]["hash"]
+
+        # Switching back to default mode reuses cache verbatim
+        third = I.build(str(tmp_path), cache=second, with_cochange=False, verify_hashes=False)
+        assert third.stats["changed"] == 0
+        assert third.stats["reused"] == 1
+        assert "content_hash" in third.files["a.py"]
+
+        # Switching forward to verify_hashes=True again also reuses cache verbatim
+        fourth = I.build(str(tmp_path), cache=third, with_cochange=False, verify_hashes=True)
+        assert fourth.stats["changed"] == 0
+        assert fourth.stats["reused"] == 1

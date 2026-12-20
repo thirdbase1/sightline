@@ -77,6 +77,10 @@ def resolve_imports(
         parts = stem.split("/")
         for i in range(len(parts)):
             suffix_index["/".join(parts[i:])].append(p)
+        if p.endswith("/__init__.py") and len(parts) >= 2:
+            pkg_parts = parts[:-1]
+            for i in range(len(pkg_parts)):
+                suffix_index["/".join(pkg_parts[i:])].append(p)
 
     scopes = _ts_aliases_by_scope(roots or [])
 
@@ -103,6 +107,13 @@ def _resolve_one(
     by_path: dict[str, FileInfoLike],
 ) -> str | None:
     if spec.startswith("."):
+        # Python relative imports use leading dots without a slash (e.g. `.sub`,
+        # `..utils`). Normalize them into POSIX-style `./sub`, `../utils`.
+        if src_path.endswith(".py") and "/" not in spec:
+            dots = len(spec) - len(spec.lstrip("."))
+            rest_mod = spec[dots:].replace(".", "/")
+            rel_prefix = "./" if dots == 1 else "../" * (dots - 1)
+            spec = f"{rel_prefix}{rest_mod}" if rest_mod else rel_prefix.rstrip("/")
         # String concatenation, not pathlib. Path is constructed 684k times on a
         # 53k-file repo and showed up as 2.9s of a 8s warm build.
         parent = src_path.rsplit("/", 1)[0] if "/" in src_path else ""
@@ -125,8 +136,8 @@ def _resolve_one(
         if hit:
             return hit
 
-    # Python: dotted module
-    if "." in spec and "/" not in spec:
+    # Python: dotted module or bare package name
+    if "/" not in spec:
         cand = spec.replace(".", "/")
         hit = _try_extensions(cand, by_path)
         if hit:
@@ -143,7 +154,7 @@ def _resolve_one(
     return None
 
 
-_TRY_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs",
+_TRY_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/__init__.py", ".py", ".go", ".rs",
              "/index.ts", "/index.tsx", "/index.js", "/index.py")
 
 
@@ -254,23 +265,31 @@ def pagerank(
         return {}
 
     if personalization:
-        focus_total = sum(personalization.values()) or 1.0
-        teleport: dict[str, float] = {
-            k: focus_floor * v / focus_total
-            for k, v in personalization.items()
-            if k in g.edges
+        node_set = set(nodes)
+        valid_focus = {
+            k: v for k, v in personalization.items() if k in node_set and v > 0
         }
-        rest = [node for node in nodes if node not in personalization]
-        if rest:
-            share = (1.0 - focus_floor) / len(rest)
-            for node in rest:
-                teleport[node] = teleport.get(node, 0.0) + share
-        elif teleport:
-            # Everything is in the focus set; spread the remainder evenly.
-            bump = (1.0 - focus_floor) / len(teleport)
-            for key in teleport:
-                teleport[key] += bump
-        uniform = False
+        if valid_focus:
+            focus_total = sum(valid_focus.values())
+            teleport: dict[str, float] = {
+                k: focus_floor * v / focus_total
+                for k, v in valid_focus.items()
+            }
+            rest = [node for node in nodes if node not in valid_focus]
+            if rest:
+                share = (1.0 - focus_floor) / len(rest)
+                for node in rest:
+                    teleport[node] = teleport.get(node, 0.0) + share
+            else:
+                # Every node is in the focus set; normalize directly to sum to 1.0.
+                teleport = {k: v / focus_total for k, v in valid_focus.items()}
+            total_tel = sum(teleport.values())
+            if total_tel > 0 and abs(total_tel - 1.0) > 1e-12:
+                teleport = {k: v / total_tel for k, v in teleport.items()}
+            uniform = False
+        else:
+            teleport = {}
+            uniform = True
     else:
         teleport = {}
         uniform = True
