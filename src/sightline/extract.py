@@ -100,6 +100,8 @@ _TS_GATE = re.compile(
 def _ts_patterns(lang: str) -> list[tuple[str, str]]:
     """(regex, kind) pairs. Ordered so that narrower patterns run first."""
     common = [
+        # exported arrow: export const foo = (a) => ... (must run before generic const)
+        (r"^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(", "function"),
         # const foo = ... / export const foo
         (r"^\s*(?:export\s+)?(?:default\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[:=]", "const"),
         # export default function foo / function foo
@@ -110,8 +112,6 @@ def _ts_patterns(lang: str) -> list[tuple[str, str]]:
         (r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)", "type"),
         (r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*[=<]", "type"),
         (r"^\s*(?:export\s+)?enum\s+([A-Za-z_$][\w$]*)", "type"),
-        # exported arrow: export const foo = (a) => ...
-        (r"^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(", "function"),
     ]
     return common
 
@@ -158,22 +158,33 @@ def extract_python(src: str) -> tuple[list[Symbol], Confidence, str]:
     lines = src.split("\n")
     in_class: str | None = None
     class_indent = 0
+    method_indent: int | None = None
 
     for i, line in enumerate(lines):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
 
+        if in_class is not None and indent <= class_indent:
+            in_class = None
+            class_indent = 0
+            method_indent = None
+        if method_indent is not None and indent <= method_indent:
+            method_indent = None
+
         m = re.match(r"^(\s*)class\s+(\w+)", line)
         if m:
             in_class = m.group(2)
             class_indent = indent
+            method_indent = None
             syms.append(Symbol(m.group(2), "class", i + 1, line.strip(), True))
             continue
 
         m = re.match(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)?", line)
         if m:
-            is_method = in_class is not None and indent > class_indent
+            is_method = in_class is not None and indent > class_indent and method_indent is None
+            if is_method:
+                method_indent = indent
             name = m.group(2)
             sig = line.strip().rstrip(":").replace("self, ", "").replace("self", "")
             if len(sig) > 140:
@@ -259,15 +270,17 @@ def extract_c(src: str) -> tuple[list[Symbol], Confidence, str]:
 def extract_kotlin(src: str) -> tuple[list[Symbol], Confidence, str]:
     syms: list[Symbol] = []
     for i, line in enumerate(src.split("\n")):
-        m = re.match(r"^\s*((?:public|private|internal|protected|open|abstract|sealed|data|inline)\s+)*(?:suspend\s+)?fun\s+(?:<[^>]+>\s*)?(\w+)", line)
+        m = re.match(r"^\s*((?:(?:public|private|internal|protected|open|abstract|sealed|data|inline)\s+)*)(?:suspend\s+)?fun\s+(?:<[^>]+>\s*)?(\w+)", line)
         if m:
+            mods = (m.group(1) or "").split()
             syms.append(Symbol(m.group(2), "function", i + 1, line.strip().rstrip("{").strip(),
-                               not (m.group(1) or "").startswith("private")))
+                               "private" not in mods))
             continue
-        m = re.match(r"^\s*((?:public|private|internal|open|abstract|sealed|data|enum|inner)\s+)*(?:class|interface|object)\s+(\w+)", line)
+        m = re.match(r"^\s*((?:(?:public|private|internal|open|abstract|sealed|data|enum|inner)\s+)*)(?:class|interface|object)\s+(\w+)", line)
         if m:
+            mods = (m.group(1) or "").split()
             syms.append(Symbol(m.group(2), "class", i + 1, line.strip().rstrip("{").strip(),
-                               not (m.group(1) or "").startswith("private")))
+                               "private" not in mods))
     if not syms:
         return [], Confidence.NONE, "no fun/class matched"
     return syms, Confidence.LIKELY, ""
@@ -276,15 +289,17 @@ def extract_kotlin(src: str) -> tuple[list[Symbol], Confidence, str]:
 def extract_swift(src: str) -> tuple[list[Symbol], Confidence, str]:
     syms: list[Symbol] = []
     for i, line in enumerate(src.split("\n")):
-        m = re.match(r"^\s*((?:public|private|internal|fileprivate|open|static|final|override)\s+)*func\s+(\w+)", line)
+        m = re.match(r"^\s*((?:(?:public|private|internal|fileprivate|open|static|final|override)\s+)*)func\s+(\w+)", line)
         if m:
+            mods = set((m.group(1) or "").split())
             syms.append(Symbol(m.group(2), "function", i + 1, line.strip().rstrip("{").strip(),
-                               not (m.group(1) or "").startswith(("private", "fileprivate"))))
+                               not ({"private", "fileprivate"} & mods)))
             continue
-        m = re.match(r"^\s*((?:public|private|internal|open|final)\s+)*(?:class|struct|enum|protocol|extension)\s+(\w+)", line)
+        m = re.match(r"^\s*((?:(?:public|private|internal|fileprivate|open|final)\s+)*)(?:class|struct|enum|protocol|extension)\s+(\w+)", line)
         if m:
+            mods = set((m.group(1) or "").split())
             syms.append(Symbol(m.group(2), "class", i + 1, line.strip().rstrip("{").strip(),
-                               not (m.group(1) or "").startswith("private")))
+                               not ({"private", "fileprivate"} & mods)))
     if not syms:
         return [], Confidence.NONE, "no func/class matched"
     return syms, Confidence.LIKELY, ""
@@ -436,7 +451,7 @@ def extract_css(src: str) -> tuple[list[Symbol], Confidence, str]:
         st = line.strip()
         if not st or st.startswith(("/*", "*", "//", "@")):
             continue
-        if st.endswith("{") and not st.startswith(("-", "}", ".")):
+        if st.endswith("{") and not st.startswith(("-", "}")):
             sel = st.rstrip("{").strip()
             if len(sel) < 100 and ":" not in sel:
                 syms.append(Symbol(sel, "class", i + 1, sel, True))

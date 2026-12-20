@@ -2,7 +2,7 @@
 
 The cache is the whole point on a 1 GB repo. A full index of 1,520 files takes
 seconds; doing it on every agent turn would be worse than reading files. So:
-content-hashed per file, incremental, and invalidated only for what changed.
+stat-signature cached per file (with optional SHA-256 via verify_hashes=True), incremental, and invalidated only for what changed.
 
 Design constraint from the research: index build cost is a real finding. One
 published benchmark measured a 12.6s index and a 113s cross-repo pass for a
@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -84,8 +85,26 @@ class Index:
         return cls(**d)
 
     def save(self, path: str | Path) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(self.to_json(), encoding="utf-8")
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.to_json()
+        fd, tmp_name = tempfile.mkstemp(
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, dest)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: str | Path) -> "Index | None":
@@ -113,6 +132,15 @@ def _file_sig(path: Path) -> tuple[str, int]:
     except OSError:
         return "", 0
     return f"{st.st_size}:{st.st_mtime_ns}", st.st_size
+
+
+def _file_hash(path: Path) -> str:
+    """Full SHA-256 content hash for verify_hashes=True."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _language(path: Path) -> str | None:
@@ -260,7 +288,7 @@ def _looks_generated(path: Path) -> bool:
     return any(marker in head for marker in ARTIFACT_MARKERS)
 
 
-def walk(root: str, max_files: int = 60_000) -> list[Path]:
+def walk(root: str, max_files: int = 60_000) -> list[str]:
     """Collect source files, skipping vendored and generated trees.
 
     Depth-first with an explicit stack, because a recursive glob on a 1 GB tree
@@ -305,15 +333,19 @@ def build(root: str, cache: Index | None = None, with_cochange: bool = True,
           verify_hashes: bool = False) -> Index:
     """Build or incrementally update an index.
 
-    Incremental: a file whose content hash matches the cache is reused verbatim,
-    including its extracted symbols. On a warm cache with a few changed files
-    this is milliseconds.
+    Incremental: by default compares stat signature (size:mtime_ns) stored in
+    `hash` for fast warm builds. When `verify_hashes=True`, compares SHA-256
+    digests stored separately in `content_hash` so toggling modes never forces
+    unnecessary rebuilds of unchanged files.
     """
     root_p = Path(root).resolve()
     root_s = str(root_p)
     prev = cache.files if cache else {}
     same_extractor = bool(cache and cache.stats.get("extractor_version") == EXTRACTOR_VERSION)
     prev_hash = {p: f.get("hash") for p, f in prev.items()} if same_extractor else {}
+    prev_content_hash = (
+        {p: f.get("content_hash") for p, f in prev.items()} if same_extractor else {}
+    )
 
     files: dict[str, dict] = {}
     changed = reused = 0
@@ -327,12 +359,22 @@ def build(root: str, cache: Index | None = None, with_cochange: bool = True,
             sig, _size = _file_sig(abs_path)
         except OSError:
             continue
-        digest = _file_hash(abs_path) if verify_hashes else sig
+        content_digest = _file_hash(abs_path) if verify_hashes else None
 
-        if rel in prev and prev_hash.get(rel) == digest:
-            files[rel] = prev[rel]
+        is_fresh = (
+            rel in prev
+            and (
+                (verify_hashes and prev_content_hash.get(rel) == content_digest)
+                or (not verify_hashes and prev_hash.get(rel) == sig)
+            )
+        )
+        if is_fresh:
+            entry = prev[rel]
+            if entry.get("hash") != sig:
+                entry = {**entry, "hash": sig}
+            files[rel] = entry
             reused += 1
-            conf_counts[prev[rel]["confidence"]] = conf_counts.get(prev[rel]["confidence"], 0) + 1
+            conf_counts[entry["confidence"]] = conf_counts.get(entry["confidence"], 0) + 1
             continue
 
         try:
@@ -346,8 +388,8 @@ def build(root: str, cache: Index | None = None, with_cochange: bool = True,
             nbytes = abs_path.stat().st_size
         except OSError:
             nbytes = 0
-        files[rel] = {
-            "hash": digest,
+        record = {
+            "hash": sig,
             "size": nbytes,
             "language": info.language,
             "loc": info.loc,
@@ -356,6 +398,9 @@ def build(root: str, cache: Index | None = None, with_cochange: bool = True,
             "imports": info.imports,
             "symbols": [asdict(s) for s in info.symbols],
         }
+        if content_digest is not None:
+            record["content_hash"] = content_digest
+        files[rel] = record
         changed += 1
         conf_counts[info.confidence.value] = conf_counts.get(info.confidence.value, 0) + 1
 
