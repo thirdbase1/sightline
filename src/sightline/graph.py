@@ -14,8 +14,7 @@ Three signals combine to decide what an agent should look at first:
 
 No embeddings. Deliberate: the published benchmarks on graph-MCP tools show the
 wins come from *structure*, while semantic search over code has a worse
-precision/recall trade and a much worse cold-start cost. See
-`references/research.md` for the evidence and the numbers.
+precision/recall trade and a much worse cold-start cost.
 """
 
 from __future__ import annotations
@@ -46,11 +45,46 @@ class Graph:
         self.edges[src].add(dst)
         self.reverse[dst].add(src)
 
-    def out_degree(self, n: str) -> int:
-        return len(self.edges.get(n, ()))
 
-    def in_degree(self, n: str) -> int:
-        return len(self.reverse.get(n, ()))
+
+def head_commit(repo: str) -> str | None:
+    """Short SHA of HEAD, or None outside a git repository."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return out or None
+
+
+def transitive_importers(edges: dict[str, list[str]], path: str, max_depth: int = 8) -> list[str]:
+    """Files that import `path`, directly or transitively, nearest first.
+
+    Breadth-first over the reversed edge map. Depth-limited so a cycle cannot
+    loop forever; the starting path is never returned.
+    """
+    reverse: dict[str, list[str]] = defaultdict(list)
+    for src, dsts in edges.items():
+        for dst in dsts:
+            reverse[dst].append(src)
+
+    seen = {path}
+    frontier = [path]
+    out: list[str] = []
+    for _ in range(max_depth):
+        nxt: list[str] = []
+        for node in frontier:
+            for importer in reverse.get(node, ()):
+                if importer not in seen:
+                    seen.add(importer)
+                    out.append(importer)
+                    nxt.append(importer)
+        if not nxt:
+            break
+        frontier = nxt
+    return out
 
 
 def resolve_imports(

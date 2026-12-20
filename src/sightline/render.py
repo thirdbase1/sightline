@@ -4,7 +4,7 @@ The output is the product. A map that is too big defeats the purpose; one that i
 too small omits the thing the agent needed. So it renders in tiers, and the
 caller picks a budget.
 
-Budget calibration, from measurement on real repos (see references/research.md):
+Budget calibration, from measurement on real repos:
 
     2k tokens   ~ 60 top symbols       orientation: "what kind of repo is this"
     8k tokens   ~ 250 symbols          feature work: enough to plan an edit
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from .index import Index, BINARY_EXTS
 
@@ -79,13 +80,24 @@ def _personalize(idx: Index, focus: list[str] | None) -> dict[str, float]:
 
     from . import graph as G
 
-    class _Info:
-        def __init__(self, p):
-            self.path = p
-            self.imports = idx.files[p]["imports"]
+    # Reuse the stored edge list when present. resolve_imports is the expensive
+    # step: measured 342ms vs 15ms on an 8k-file index, and every focused map
+    # paid it again. Only older indexes without stored edges rebuild the graph.
+    if idx.edges:
+        g = G.Graph()
+        for node in idx.files:
+            g.add_node(node)
+        for src, dsts in idx.edges.items():
+            for dst in dsts:
+                g.add_edge(src, dst)
+    else:
+        class _Info:
+            def __init__(self, p):
+                self.path = p
+                self.imports = idx.files[p]["imports"]
 
-    infos = {p: _Info(p) for p in idx.files}
-    g = G.resolve_imports(infos, roots=[idx.root])
+        infos = {p: _Info(p) for p in idx.files}
+        g = G.resolve_imports(infos, roots=[idx.root])
     # 0.85 floor: an explicit focus scopes the map. The default 0.35 exists so a
     # task-focused map still shows unrelated modules; when the caller names a
     # directory, that intent should dominate.
@@ -186,18 +198,6 @@ def _rollup(idx: Index, ranks: dict[str, float], budget_files: int) -> list[str]
         names = ", ".join(p.rsplit("/", 1)[-1] for p in top)
         lines.append(f"{d}/  [{len(members)} files, {loc:,} LOC, {syms} symbols]  top: {names}\n")
     return lines
-
-
-# Keyed on the file map's identity via id() BUT with an explicit size bound and
-# the map object held strongly, so an id cannot be recycled while cached.
-#
-# The first version keyed on `id(idx)` and never evicted: 23k entries leaked per
-# run, and because id() is a memory address, a freed Index could have its id
-# reused by a new object - serving one repo's directory index to another.
-# WeakKeyDictionary is not an option: Index is a dataclass with eq=True and
-# therefore unhashable.
-_DIR_INDEX_CACHE: dict[int, tuple[dict, dict[str, list[str]]]] = {}
-_DIR_INDEX_MAX = 4
 
 
 def _dir_index(idx: Index) -> dict[str, list[str]]:
@@ -327,6 +327,7 @@ def render_map(idx: Index, opts: RenderOptions | None = None) -> str:
                   f"{hint}\n")
         body = _rollup(idx, ranks, opts.budget)
         out = header + "\n" + "".join(body)
+        final_lines: list[str] = [header, "\n"] + list(body)
 
         # Spend the leftover budget expanding the top directories rather than
         # returning a 3k-token answer to a 25k-token request.
@@ -368,14 +369,20 @@ def render_map(idx: Index, opts: RenderOptions | None = None) -> str:
                     rentries[i] = (d, lines + extra)
                     budget_left -= cost
 
-            out = header + "\n" + "".join(ln for _, ls in rentries for ln in ls)
-        # Trim to budget
+            final_lines = [header, "\n"] + [
+                ln for _, ls in rentries for ln in ls
+            ]
+            out = "".join(final_lines)
+
+        # Trim to budget. Trim the *expanded* lines, not the bare rollup: the
+        # earlier version fell back to `body`, discarding every directory
+        # expansion and stamping the result "truncated" at ~22% of the budget.
         if len(out) / CHARS_PER_TOKEN > opts.budget:
             kept: list[str] = [header, "\n"]
             used = len(header)
-            limit = (opts.budget - 60) * CHARS_PER_TOKEN
-            for line in body:
-                if used + len(line) > limit:
+            trim_limit = (opts.budget - 40) * CHARS_PER_TOKEN
+            for line in final_lines[2:]:
+                if used + len(line) > trim_limit:
                     break
                 kept.append(line)
                 used += len(line)
@@ -383,9 +390,26 @@ def render_map(idx: Index, opts: RenderOptions | None = None) -> str:
         return out
 
     lines: list[str] = []
+    # Group files by directory so each header is emitted once. Ranking is global
+    # by score; emitting a header every time the directory changes repeats the
+    # same header whenever files from one directory are non-contiguous (a 400-file
+    # render emitted 400 headers for 70 directories). Directories stay ordered by
+    # their best-ranked file, files inside a directory stay rank-ordered.
+    if opts.group_by_dir:
+        dir_order: list[str] = []
+        buckets: dict[str, list[tuple[str, dict]]] = {}
+        for path, meta in ordered:
+            directory = path.rsplit("/", 1)[0] if "/" in path else "."
+            if directory not in buckets:
+                buckets[directory] = []
+                dir_order.append(directory)
+            buckets[directory].append((path, meta))
+        ordered = [kv for d in dir_order for kv in buckets[d]]
+
     # Work in characters; a map that reports its own size must fit inside the
-    # budget it was given, footer included.
-    char_budget = max(1200, (opts.budget - 90) * CHARS_PER_TOKEN)
+    # budget it was given, footer included. No floor larger than the caller's
+    # ceiling: budget 200 must not return 350 tokens.
+    char_budget = max(0, (opts.budget - 90) * CHARS_PER_TOKEN)
     used_chars = 0
     used = 0
     rendered_files = 0
@@ -583,8 +607,14 @@ def render_listing_direct(
             return f"{n / 1000:.0f}K"
         return str(n) if n else ""
 
-    base = _P(root) / path.strip("/") if path.strip("/") not in ("", ".") else _P(root)
-    if str(path).strip("/") not in ("", "."):
+    root_p = _P(root).resolve()
+    want = path.strip("/")
+    # Never trust a caller-supplied path: resolve it and require containment, so
+    # `sightline_list(path="../../../etc")` cannot walk outside the repository.
+    base = (root_p / want).resolve() if want not in ("", ".") else root_p
+    if base != root_p and root_p not in base.parents:
+        raise ValueError(f"path {path!r} escapes the repository root")
+    if want not in ("", "."):
         header = str(path).strip("/") + "/\n"
     else:
         header = ""
@@ -651,7 +681,8 @@ def render_listing_direct(
 
 def render_file(idx: Index, path: str) -> str | None:
     """Full symbol list for one file, ignoring the global budget."""
-    meta = idx.files.get(path.lstrip("./"))
+    key = path[2:] if path.startswith("./") else path
+    meta = idx.files.get(key)
     if not meta:
         return None
     lines = [f"{path} [{meta['loc']} LOC, {meta['confidence']}]\n"]
