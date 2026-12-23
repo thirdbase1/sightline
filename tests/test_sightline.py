@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import importlib.util
 import pytest
 
 from sightline import extract, graph, render
+
+
+def load_linebench():
+    path = __import__("pathlib").Path(__file__).resolve().parents[1] / "bench" / "linebench.py"
+    spec = importlib.util.spec_from_file_location("linebench", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class TestExtract:
@@ -1089,6 +1099,99 @@ class TestPR1ReviewFixes:
         fourth = I.build(str(tmp_path), cache=third, with_cochange=False, verify_hashes=True)
         assert fourth.stats["changed"] == 0
         assert fourth.stats["reused"] == 1
+
+
+class TestRegionRetrievalExperiment:
+    def test_region_mode_adds_numbered_body_lines_only_when_requested(self, tmp_path):
+        from sightline.index import Index
+
+        source = tmp_path / "core.py"
+        source.write_text(
+            "def calculate(value):\n"
+            "    normalized = value.strip()\n"
+            "    return normalized\n"
+            "\n"
+            "def unrelated():\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        idx = Index(
+            root=str(tmp_path),
+            files={"core.py": {
+                "hash": "x", "size": source.stat().st_size, "language": "python",
+                "loc": 6, "confidence": "likely", "note": "", "imports": [],
+                "symbols": [{"name": "calculate", "kind": "function", "line": 1,
+                             "signature": "def calculate(value)", "exported": True,
+                             "parent": None}],
+            }},
+            ranks={"core.py": 1.0}, stats={"files": 1, "loc": 6, "edges": 0},
+        )
+        compact = render.render_map(idx, render.RenderOptions(budget=1000))
+        region = render.render_map(idx, render.RenderOptions(budget=1000, region_lines=3))
+        assert "      2: normalized = value.strip()" not in compact
+        assert "      2: normalized = value.strip()" in region
+        assert "      3: return normalized" in region
+        assert "      5: def unrelated()" not in region
+        assert len(region) / render.CHARS_PER_TOKEN <= 1000
+
+    def test_region_mode_stays_inside_repo_root(self, tmp_path):
+        from sightline.index import Index
+
+        outside = tmp_path.parent / "outside-secret.py"
+        outside.write_text("def hidden(): pass\n", encoding="utf-8")
+        idx = Index(root=str(tmp_path), files={"../outside-secret.py": {
+            "hash": "x", "size": outside.stat().st_size, "language": "python",
+            "loc": 1, "confidence": "likely", "note": "", "imports": [],
+            "symbols": [{"name": "hidden", "kind": "function", "line": 1,
+                         "signature": "def hidden()", "exported": True,
+                         "parent": None}],
+        }}, ranks={"../outside-secret.py": 1.0},
+            stats={"files": 1, "loc": 1, "edges": 0})
+        out = render.render_map(idx, render.RenderOptions(budget=1000, region_lines=4))
+        assert "hidden" in out
+        assert "      1: def hidden(): pass" not in out
+
+    def test_emitted_spans_include_opt_in_region_context(self):
+        from sightline import lines
+
+        rendered = (
+            "src/\n"
+            "  core.py [20]\n"
+            "    1: def calculate(value)\n"
+            "      2: normalized = value.strip()\n"
+            "      3: return normalized\n"
+        )
+        spans = lines.emitted_spans(rendered)
+        assert {(s.path, s.start) for s in spans} == {
+            ("src/core.py", 1), ("src/core.py", 2), ("src/core.py", 3)
+        }
+
+    def test_linebench_changed_spans_ignore_non_source_files(self, tmp_path):
+        import subprocess
+
+        lb = load_linebench()
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        (tmp_path / "a.py").write_text("def before():\n    return 0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp_path), "add", "a.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "-c", "user.name=T", "-c", "user.email=t@example.com",
+             "commit", "-qm", "initial"], check=True,
+        )
+        (tmp_path / "a.py").write_text(
+            "def before():\n    return 1\n    # changed\n", encoding="utf-8"
+        )
+        (tmp_path / "notes.txt").write_text("one\ntwo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp_path), "add", "a.py", "notes.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "-c", "user.name=T", "-c", "user.email=t@example.com",
+             "commit", "-qm", "change"], check=True,
+        )
+        commit = subprocess.run(
+            ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        spans = lb.changed_spans(tmp_path, commit)
+        assert spans and all(s.path == "a.py" for s in spans)
 
 
 class TestBudgetAndScopeFixes:

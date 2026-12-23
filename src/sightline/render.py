@@ -49,6 +49,10 @@ class RenderOptions:
     # Prefix each declaration with its line number. Measured: adds ~4 chars per
     # symbol and is what lets an agent read a span rather than a whole file.
     show_line_numbers: bool = True
+    # Experimental: include up to this many source lines after each declaration
+    # header. Zero keeps the compact default map; nonzero is useful for measuring
+    # whether bounded body context improves line-level retrieval.
+    region_lines: int = 0
     # Force the per-file list even when the repo is too large for it to be
     # representative. Directory rollup is the default for big repos.
     force_files: bool = False
@@ -462,6 +466,17 @@ def render_map(idx: Index, opts: RenderOptions | None = None) -> str:
         capped = max(0, len(syms) - len(shown))
 
         body_lines: list[str] = []
+        source_lines: list[str] | None = None
+        if opts.region_lines > 0 and shown:
+            try:
+                source_path = (Path(idx.root) / path).resolve()
+                repo_root = Path(idx.root).resolve()
+                if source_path.is_relative_to(repo_root):
+                    source_lines = source_path.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+            except OSError:
+                source_lines = None
         for s in shown:
             sig = (s.get("signature") or s["name"]) if opts.show_signatures else s["name"]
             sig = re.sub(r"\s+", " ", sig).strip()
@@ -471,13 +486,42 @@ def render_map(idx: Index, opts: RenderOptions | None = None) -> str:
             # of the file. Costs ~4 chars, removes the forced full read.
             line = s.get("line")
             loc = f"{line}: " if opts.show_line_numbers and isinstance(line, int) else ""
-            body_lines.append(f"    {loc}{sig}\n")
+            rendered_symbol = f"    {loc}{sig}\n"
+            if source_lines is not None and isinstance(line, int) and opts.region_lines > 0:
+                # Explicitly heuristic, not AST-derived: include a bounded number
+                # of source lines after the declaration header for evaluation.
+                start = max(0, line)
+                end = min(len(source_lines), line + opts.region_lines)
+                declared_indent = (
+                    len(source_lines[line - 1]) - len(source_lines[line - 1].lstrip())
+                    if 1 <= line <= len(source_lines) else None
+                )
+                region = []
+                for source_line_number in range(start, end):
+                    raw_line = source_lines[source_line_number]
+                    snippet = raw_line.strip()
+                    if not snippet:
+                        continue
+                    if (declared_indent is not None and source_line_number != line
+                            and len(raw_line) - len(raw_line.lstrip()) <= declared_indent):
+                        # Stop at the next declaration at the same or outer level
+                        # instead of leaking into the next top-level function.
+                        if re.match(
+                            r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+                            r"(?:function|class|def|func|fn|interface|type|const|let|var)\b",
+                            raw_line,
+                        ):
+                            break
+                    region.append(f"      {source_line_number + 1}: {snippet}\n")
+                rendered_symbol += "".join(region)
+            body_lines.append(rendered_symbol)
 
         accepted: list[str] = []
         block_chars = len(head)
         for bl in body_lines:
             if used_chars + block_chars + len(bl) > char_budget:
-                capped += len(body_lines) - len(accepted)
+                if bl.startswith("    ") and not bl.startswith("      "):
+                    capped += 1
                 break
             accepted.append(bl)
             block_chars += len(bl)
