@@ -38,8 +38,14 @@ Five tools, each replacing at least one built-in:
 
 ## The numbers
 
-**Accuracy** — 183 questions across 21 repos, each checked against an oracle that
-never reads the index (directory listing, `git grep`, the file itself):
+These are results from the checked-in benchmark runs, not a promise for every
+repository or question. The older Q&A benchmark measures whether a file or
+symbol appears in output; it does not measure whether the right lines were
+shown. See [the line-metrics note](docs/LINE-METRICS.md) before interpreting
+"accuracy" as edit localization.
+
+**File/question-level results** — 183 questions across 21 repos, using an oracle
+that does not consult the index (directory listing, `git grep`, or the file):
 
 | Arm | Accuracy | Tokens |
 |---|---|---|
@@ -47,7 +53,8 @@ never reads the index (directory listing, `git grep`, the file itself):
 | **map, 2 calls** | **92%** | **304k** |
 | grep + read | 68% | 712k |
 
-92% at **2.34x lower cost**, and it wins at every repo size:
+That dataset reported 92% at **2.34x lower cost**. This is file/question-level
+accuracy, not line-level edit localization; results vary by repository and task.
 
 | Files | map | grep |
 |---|---|---|

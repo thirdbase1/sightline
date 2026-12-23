@@ -122,7 +122,7 @@ TOOLS: list[dict[str, Any]] = [
             "output says it is 'showing directories', either raise the budget or use "
             "focus to re-rank toward one area."
         ),
-        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -158,7 +158,7 @@ TOOLS: list[dict[str, Any]] = [
             "than what the code does. 3x fewer tokens than a directory listing and it "
             "includes the symbol count per file."
         ),
-        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -194,7 +194,7 @@ TOOLS: list[dict[str, Any]] = [
             "when you only need its API surface. Costs about 40 tokens per file "
             "versus 13,000 to read a 50 KB file."
         ),
-        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -221,7 +221,7 @@ TOOLS: list[dict[str, Any]] = [
             "and want its location; use grep instead when you are searching for a "
             "string literal or a usage."
         ),
-        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -255,7 +255,7 @@ TOOLS: list[dict[str, Any]] = [
             "shared function to see the blast radius, in one call instead of a grep "
             "plus a read per hit."
         ),
-        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {

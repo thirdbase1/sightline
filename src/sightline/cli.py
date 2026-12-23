@@ -254,12 +254,18 @@ def cmd_impact(args) -> int:
     if target not in idx.files:
         members = [p for p in idx.files if p.startswith(target + "/")]
         print(f"{target}/ [{len(members)} files] is depended on by:")
-        seen: set[str] = set()
-        for mp in members:
-            for imp in rev.get(mp, ()):
-                if imp not in members:
-                    seen.add(imp)
-        for p in sorted(seen, key=lambda x: -idx.ranks.get(x, 0))[: args.limit]:
+        # Walk reverse edges from every file in the directory. Seed `seen` with
+        # members so internal imports neither appear in the result nor loop.
+        seen = set(members)
+        pending = list(members)
+        while pending:
+            dependency = pending.pop()
+            for importer in rev.get(dependency, ()):
+                if importer not in seen:
+                    seen.add(importer)
+                    pending.append(importer)
+        importers = seen.difference(members)
+        for p in sorted(importers, key=lambda x: -idx.ranks.get(x, 0))[: args.limit]:
             print(f"    {p}")
         return 0
 

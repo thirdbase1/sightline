@@ -158,37 +158,36 @@ def extract_typescript(src: str) -> tuple[list[Symbol], Confidence, str]:
 def extract_python(src: str) -> tuple[list[Symbol], Confidence, str]:
     syms: list[Symbol] = []
     lines = src.split("\n")
-    # Stack of (class_name, indent). A nested class pushes its own frame; a
-    # method belongs to the innermost class whose indent it is deeper than.
-    class_stack: list[tuple[str, int]] = []
-    method_indents: list[int] = []
+    # Each class frame tracks the indent of its direct methods. A local class
+    # starts a fresh scope even when nested inside an outer method.
+    class_stack: list[dict[str, int | str | None]] = []
 
     for i, line in enumerate(lines):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
 
-        while class_stack and indent <= class_stack[-1][1]:
+        while class_stack and indent <= int(class_stack[-1]["indent"]):
             class_stack.pop()
-        while method_indents and indent <= method_indents[-1]:
-            method_indents.pop()
 
         m = re.match(r"^(\s*)class\s+(\w+)", line)
         if m:
-            class_stack.append((m.group(2), indent))
+            class_stack.append({"name": m.group(2), "indent": indent, "method_indent": None})
             syms.append(Symbol(m.group(2), "class", i + 1, line.strip(), True))
             continue
 
         m = re.match(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)?", line)
         if m:
-            in_class = class_stack[-1][0] if class_stack else None
+            frame = class_stack[-1] if class_stack else None
+            in_class = str(frame["name"]) if frame else None
+            previous_method_indent = int(frame["method_indent"]) if frame and frame["method_indent"] is not None else None
             is_method = (
-                in_class is not None
-                and indent > class_stack[-1][1]
-                and not method_indents
+                frame is not None
+                and indent > int(frame["indent"])
+                and (previous_method_indent is None or indent <= previous_method_indent)
             )
             if is_method:
-                method_indents.append(indent)
+                frame["method_indent"] = indent
             name = m.group(2)
             # Strip a leading `self`/`cls` parameter by anchor, not substring.
             # `.replace("self", "")` turned `def self_healing` into `def _healing`.

@@ -37,8 +37,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import random
 import re
+import random
 import shutil
 import subprocess
 import sys
@@ -199,13 +199,33 @@ def map_names(out: str, target: str, is_dir: bool = False) -> bool:
     the apparent "grep wins on small repos" result.
     """
     if is_dir or target.endswith("/"):
-        return target.rstrip("/") + "/" in out
-    base = target.rsplit("/", 1)[-1]
-    return base in out or target in out
+        wanted = target.rstrip("/") + "/"
+        return any(line.strip() == wanted for line in out.splitlines())
+    wanted = target.replace("\\", "/").lstrip("./")
+    file_header = re.compile(r"^ {2}(\S+) \[(\d+)\]$")
+    directory = ""
+    for line in out.splitlines():
+        if line and not line[0].isspace() and line.endswith("/"):
+            directory = line.rstrip("/")
+            continue
+        match = file_header.match(line)
+        if match:
+            path = f"{directory}/{match.group(1)}" if directory else match.group(1)
+            if path == wanted:
+                return True
+    return False
 
 
 def map_names_all(out: str, symbols: list[str]) -> int:
-    return sum(1 for s in symbols if s in out)
+    declarations = set()
+    for line in out.splitlines():
+        match = re.match(r"^ {4}(?:\d+: )?(.+)$", line)
+        if match:
+            declarations.add(match.group(1))
+    return sum(1 for symbol in symbols if any(
+        re.search(rf"(?<![\w$]){re.escape(symbol)}(?![\w$])", decl)
+        for decl in declarations
+    ))
 
 
 def grep_baseline(repo: Path, q: dict) -> tuple[int, int, bool]:
@@ -280,7 +300,6 @@ def main() -> int:
 
             # Arm B: two calls - orient then focus on the most likely directory.
             hit_b = 0
-            tok_b = tok1        # the orientation map, fetched once
             focus_tokens: list[int] = []
             for q in qs:
                 if q["type"] == "orient":
@@ -325,16 +344,18 @@ def main() -> int:
                 / max(1, sum(len(q["expect_symbols"]) for q in outline_qs))
             )
 
+            tok_b = tok1 + sum(focus_tokens)
             rec = {
                 "repo": slug, "files": len(idx.files), "questions": len(qs),
                 "by_type": {t: sum(1 for q in qs if q["type"] == t)
                             for t in ("orient", "drill", "outline")},
                 "map1_hit": hit_a, "map2_hit": hit_b, "grep_hit": g_hit,
                 "map1_tok": tok1, "map2_tok": tok_b,
+                "map2_focus_tok": sum(focus_tokens),
                 "focus_tok_median": int(sorted(focus_tokens)[len(focus_tokens) // 2])
                 if focus_tokens else 0,
                 "grep_tok": g_tok,
-                "map_calls": 1, "map2_calls": 2, "grep_calls": g_calls,
+                "map_calls": 1, "map2_calls": 1 + len(focus_tokens), "grep_calls": g_calls,
                 "outline_symbol_recall": round(sym_score, 3),
             }
             rows.append(rec)

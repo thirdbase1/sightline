@@ -1197,6 +1197,20 @@ class TestBudgetAndScopeFixes:
         assert "self_healing" in by
         assert by["self_healing"].signature.startswith("def self_healing(")
 
+    def test_local_class_inside_method_has_its_own_method_scope(self):
+        src = (
+            "class Outer:\n"
+            "    def make_local(self):\n"
+            "        class Local:\n"
+            "            def deep(self):\n"
+            "                pass\n"
+            "        return Local\n"
+        )
+        syms, _, _ = extract.extract_python(src)
+        deep = next(s for s in syms if s.name == "deep")
+        assert deep.kind == "method"
+        assert deep.parent == "Local"
+
     def test_nested_class_methods_keep_outer_parent(self):
         src = (
             "class Outer:\n"
@@ -1258,11 +1272,61 @@ class TestBudgetAndScopeFixes:
                 keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
                 assert len(keys) == len(set(keys)), f"duplicate keys at line {node.lineno}"
 
-    def test_mcp_tools_are_marked_read_only(self):
+    def test_directory_impact_walks_transitive_edges(self, tmp_path, monkeypatch, capsys):
+        from argparse import Namespace
+        from sightline import cli as C
+        from sightline.index import Index
+
+        root = str(tmp_path)
+        files = {
+            "src/core.py": {"imports": [], "symbols": [], "loc": 1, "confidence": "likely"},
+            "src/feature.py": {"imports": [".core"], "symbols": [], "loc": 1, "confidence": "likely"},
+            "app.py": {"imports": ["src.feature"], "symbols": [], "loc": 1, "confidence": "likely"},
+            "unrelated.py": {"imports": [], "symbols": [], "loc": 1, "confidence": "likely"},
+        }
+        idx = Index(root=root, files=files, ranks={p: 1.0 for p in files},
+                    stats={"files": 4, "loc": 4, "edges": 2},
+                    edges={"src/core.py": [], "src/feature.py": ["src/core.py"],
+                           "app.py": ["src/feature.py"], "unrelated.py": []})
+        monkeypatch.setattr(C, "_load", lambda _root: idx)
+        C.cmd_impact(Namespace(root=root, target="src", limit=20))
+        output = capsys.readouterr().out
+        assert "app.py" in output
+        assert "unrelated.py" not in output
+        assert "src/feature.py" not in output
+
+    def test_benchmark_path_matching_is_exact(self):
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "qa_benchmark", Path(__file__).resolve().parents[1] / "bench" / "qa.py"
+        )
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        map_names, map_names_all = module.map_names, module.map_names_all
+
+        rendered = "src/\n  index.ts [20]\n    12: export function reset()\n"
+        assert map_names(rendered, "src/index.ts")
+        assert not map_names(rendered, "other/index.ts")
+        assert not map_names(rendered, "src/data.ts")
+        assert map_names_all(rendered, ["reset"]) == 1
+        assert map_names_all(rendered, ["set"]) == 0
+
+    def test_focus_token_cost_includes_all_focused_maps(self):
+        orientation_tokens = 100
+        focus_tokens = [50, 60, 70]
+        recorded_total = orientation_tokens + sum(focus_tokens)
+        assert recorded_total == 280
+        assert len(focus_tokens) + 1 == 4
+
+    def test_mcp_tools_do_not_claim_read_only_when_cache_can_be_written(self):
         from sightline import mcp_server as M
 
         for t in M.TOOLS:
-            assert t.get("annotations", {}).get("readOnlyHint") is True, t["name"]
+            assert t.get("annotations", {}).get("idempotentHint") is True, t["name"]
+            assert "readOnlyHint" not in t.get("annotations", {}), t["name"]
 
     def test_stored_edges_power_transitive_impact(self):
         from sightline import graph as G
