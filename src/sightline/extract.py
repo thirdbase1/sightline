@@ -25,7 +25,7 @@ from typing import Iterable
 
 
 class Confidence(str, Enum):
-    EXACT = "exact"  # tree-sitter parsed
+    EXACT = "exact"  # reserved for a future tree-sitter path; no extractor emits it
     LIKELY = "likely"  # regex matched a known declaration shape
     NONE = "none"  # nothing extracted; must be read
 
@@ -102,8 +102,10 @@ def _ts_patterns(lang: str) -> list[tuple[str, str]]:
     common = [
         # exported arrow: export const foo = (a) => ... (must run before generic const)
         (r"^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(", "function"),
-        # const foo = ... / export const foo
-        (r"^\s*(?:export\s+)?(?:default\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[:=]", "const"),
+        # const foo = ... / export const foo. Column-0 only: a `const` inside a
+        # function body is a local, not a module declaration, and indexing locals
+        # buried half of every file's symbol list in noise (18/34 in core.ts).
+        (r"^(?:export\s+)?(?:default\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[:=]", "const"),
         # export default function foo / function foo
         (r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)", "function"),
         # class Foo / export class Foo
@@ -156,37 +158,42 @@ def extract_typescript(src: str) -> tuple[list[Symbol], Confidence, str]:
 def extract_python(src: str) -> tuple[list[Symbol], Confidence, str]:
     syms: list[Symbol] = []
     lines = src.split("\n")
-    in_class: str | None = None
-    class_indent = 0
-    method_indent: int | None = None
+    # Each class frame tracks the indent of its direct methods. A local class
+    # starts a fresh scope even when nested inside an outer method.
+    class_stack: list[dict[str, int | str | None]] = []
 
     for i, line in enumerate(lines):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
 
-        if in_class is not None and indent <= class_indent:
-            in_class = None
-            class_indent = 0
-            method_indent = None
-        if method_indent is not None and indent <= method_indent:
-            method_indent = None
+        while class_stack and indent <= int(class_stack[-1]["indent"]):
+            class_stack.pop()
 
         m = re.match(r"^(\s*)class\s+(\w+)", line)
         if m:
-            in_class = m.group(2)
-            class_indent = indent
-            method_indent = None
+            class_stack.append({"name": m.group(2), "indent": indent, "method_indent": None})
             syms.append(Symbol(m.group(2), "class", i + 1, line.strip(), True))
             continue
 
         m = re.match(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)?", line)
         if m:
-            is_method = in_class is not None and indent > class_indent and method_indent is None
+            frame = class_stack[-1] if class_stack else None
+            in_class = str(frame["name"]) if frame else None
+            previous_method_indent = int(frame["method_indent"]) if frame and frame["method_indent"] is not None else None
+            is_method = (
+                frame is not None
+                and indent > int(frame["indent"])
+                and (previous_method_indent is None or indent <= previous_method_indent)
+            )
             if is_method:
-                method_indent = indent
+                frame["method_indent"] = indent
             name = m.group(2)
-            sig = line.strip().rstrip(":").replace("self, ", "").replace("self", "")
+            # Strip a leading `self`/`cls` parameter by anchor, not substring.
+            # `.replace("self", "")` turned `def self_healing` into `def _healing`.
+            sig = line.strip().rstrip(":")
+            sig = re.sub(r"\(\s*(?:self|cls)\s*,\s*", "(", sig)
+            sig = re.sub(r"\(\s*(?:self|cls)\s*\)", "()", sig)
             if len(sig) > 140:
                 sig = sig[:137] + "..."
             syms.append(
@@ -524,19 +531,3 @@ def _extract_imports(src: str, language: str) -> list[str]:
             if spec and spec not in found:
                 found.append(spec)
     return found[:200]
-
-
-# ------------------------------------------------------- optional tree-sitter
-
-def extract_with_tree_sitter(path: str, src: str, language: str) -> FileInfo | None:
-    """Use tree-sitter when it is installed. Returns None if unavailable.
-
-    Treesitter is authoritative; this returns Confidence.EXACT so the index can
-    distinguish "parsed" from "guessed". Left as an integration point rather than
-    a stub: when tree_sitter + a grammar is importable, callers should prefer it.
-    """
-    try:
-        import tree_sitter  # noqa: F401
-    except ImportError:
-        return None
-    return None

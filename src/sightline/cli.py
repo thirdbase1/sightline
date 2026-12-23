@@ -213,6 +213,22 @@ def cmd_callers(args) -> int:
     # reported 67 importers where grep finds 51 - a false-positive rate of 31%,
     # and false positives here are worse than misses because the agent then reads
     # files that cannot possibly contain the answer.
+    rev = _reverse_edges(idx)
+
+    for path in defining[:5]:
+        importers = sorted(rev.get(path, ()), key=lambda x: -idx.ranks.get(x, 0))
+        print(f"{args.symbol} defined in {path} [{idx.files[path]['confidence']}]")
+        print(f"  imported by {len(importers)} file(s):")
+        for p in importers[: args.limit]:
+            print(f"    {p}")
+    return 0
+
+
+def _reverse_edges(idx: I.Index) -> dict[str, list[str]]:
+    """path -> files importing it. Prefers stored edges; rebuilds only for
+    indexes written before edges were persisted."""
+    if idx.edges:
+        return idx.reverse_edges()
     from . import graph as G
 
     class _Info:
@@ -222,13 +238,86 @@ def cmd_callers(args) -> int:
 
     infos = {p: _Info(p, m["imports"]) for p, m in idx.files.items()}
     g = G.resolve_imports(infos, roots=[idx.root])
+    return {k: sorted(v) for k, v in g.reverse.items()}
 
-    for path in defining[:5]:
-        importers = sorted(g.reverse.get(path, ()), key=lambda x: -idx.ranks.get(x, 0))
-        print(f"{args.symbol} defined in {path} [{idx.files[path]['confidence']}]")
-        print(f"  imported by {len(importers)} file(s):")
+
+def cmd_impact(args) -> int:
+    """Transitive blast radius of a file or directory: who depends on it."""
+    from . import graph as G
+
+    idx = _load(args.root)
+    target = args.target.strip("/")
+    if target not in idx.files and not any(p.startswith(target + "/") for p in idx.files):
+        print(f"not in index: {target}")
+        return 2
+    rev = _reverse_edges(idx)
+    if target not in idx.files:
+        members = [p for p in idx.files if p.startswith(target + "/")]
+        print(f"{target}/ [{len(members)} files] is depended on by:")
+        # Walk reverse edges from every file in the directory. Seed `seen` with
+        # members so internal imports neither appear in the result nor loop.
+        seen = set(members)
+        pending = list(members)
+        while pending:
+            dependency = pending.pop()
+            for importer in rev.get(dependency, ()):
+                if importer not in seen:
+                    seen.add(importer)
+                    pending.append(importer)
+        importers = seen.difference(members)
         for p in sorted(importers, key=lambda x: -idx.ranks.get(x, 0))[: args.limit]:
             print(f"    {p}")
+        return 0
+
+    importers = G.transitive_importers(_edges(idx), target)
+    direct = set(rev.get(target, ()))
+    print(f"{target} imported by {len(direct)} direct, {len(importers)} transitive file(s):")
+    for p in sorted(importers, key=lambda x: -idx.ranks.get(x, 0))[: args.limit]:
+        mark = "" if p in direct else "  (transitive)"
+        print(f"    {p}{mark}")
+    return 0
+
+
+def _edges(idx: I.Index) -> dict[str, list[str]]:
+    """path -> imported paths. Prefers stored edges; rebuilds for old indexes."""
+    if idx.edges:
+        return idx.edges
+    from . import graph as G
+
+    class _Info:
+        def __init__(self, p, imps):
+            self.path = p
+            self.imports = imps
+
+    infos = {p: _Info(p, m["imports"]) for p, m in idx.files.items()}
+    g = G.resolve_imports(infos, roots=[idx.root])
+    return {k: sorted(v) for k, v in g.edges.items()}
+
+
+def cmd_diff(args) -> int:
+    """Files changed since a git ref, re-ranked, as a markdown-ish map."""
+    import subprocess
+
+    idx = _load(args.root)
+    try:
+        out = subprocess.run(
+            ["git", "-C", idx.root, "diff", "--name-only", args.base],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        sys.stderr.write(f"git diff failed: {e}\n")
+        return 2
+    changed = [l.strip() for l in out.splitlines() if l.strip() in idx.files]
+    if not changed:
+        print(f"no indexed files changed since {args.base}")
+        return 0
+    print(f"# {len(changed)} changed files since {args.base}")
+    for path in sorted(changed, key=lambda p: -idx.ranks.get(p, 0))[: args.limit]:
+        meta = idx.files[path]
+        print(f"{path}  [{meta['loc']} LOC, {meta['confidence']}]")
+        for s in meta["symbols"][:8]:
+            loc = f"{s['line']}: " if isinstance(s.get("line"), int) else ""
+            print(f"    {loc}{s.get('signature') or s['name']}")
     return 0
 
 
@@ -247,6 +336,8 @@ def cmd_actions(args) -> int:
             "file": "declarations in one file, with signatures",
             "find": "declarations matching a name or signature",
             "callers": "files importing the file that defines a symbol",
+            "impact": "transitive importers of a file or directory",
+            "diff": "files changed since a git ref, ranked",
         },
     }, indent=2))
     return 0
@@ -307,6 +398,17 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("symbol")
     c.add_argument("--limit", type=int, default=20)
     c.set_defaults(func=cmd_callers)
+
+    imp = add_root(sub.add_parser("impact", help="transitive blast radius of a path"))
+    imp.add_argument("target", help="file or directory to measure importers of")
+    imp.add_argument("--limit", type=int, default=30)
+    imp.set_defaults(func=cmd_impact)
+
+    df = add_root(sub.add_parser("diff", help="changed files since a git ref"))
+    df.add_argument("base", nargs="?", default="HEAD~1",
+                    help="git ref to diff against (default HEAD~1)")
+    df.add_argument("--limit", type=int, default=60)
+    df.set_defaults(func=cmd_diff)
 
     a = sub.add_parser("actions", help="list supported actions (self-describing)")
     a.set_defaults(func=cmd_actions)

@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -49,10 +50,6 @@ ARTIFACT_MARKERS = (
     "!function(e,t){",                     # minified UMD opener
 )
 
-# Files smaller than this in a directory that also contains an identical-shaped
-# sibling set are usually generated stubs, not source.
-MIN_MEANINGFUL_BYTES = 60
-
 # Files above this are almost always data, generated, or minified.
 MAX_FILE_BYTES = 1_500_000
 
@@ -60,7 +57,7 @@ MAX_FILE_BYTES = 1_500_000
 # parser invalidates the affected entries instead of silently reusing stale
 # symbol lists forever. This is exactly the bug that made newly-added C, Kotlin
 # and Swift extractors appear to do nothing: the content hash had not changed.
-EXTRACTOR_VERSION = "15"
+EXTRACTOR_VERSION = "16"
 
 
 @dataclass
@@ -74,6 +71,17 @@ class Index:
     # assigned after construction does not survive serialization, which is how it
     # ended up computed-but-unused.
     cochange: dict[str, int] = field(default_factory=dict)
+    # Resolved import edges (path -> sorted imported paths). Stored so a focused
+    # map or `callers` does not re-run resolve_imports across every file.
+    edges: dict[str, list[str]] = field(default_factory=dict)
+
+    def reverse_edges(self) -> dict[str, list[str]]:
+        """path -> files importing it, derived from the stored edge list."""
+        rev: dict[str, list[str]] = {}
+        for src, dsts in self.edges.items():
+            for dst in dsts:
+                rev.setdefault(dst, []).append(src)
+        return rev
 
     # -- serialization -----------------------------------------------------
     def to_json(self) -> str:
@@ -159,26 +167,6 @@ BINARY_EXTS = {
     ".pyc", ".pyo", ".wasm", ".pt", ".onnx", ".safetensors", ".db", ".sqlite",
 }
 
-_LISTING_EXTS_OLD = {
-    ".json", ".yaml", ".yml", ".toml", ".ini", ".env", ".cfg", ".conf",
-    ".md", ".mdx", ".txt", ".rst", ".lock", ".mod", ".sum", ".gradle",
-    ".dockerfile", ".make", ".mk", ".cmake", ".sql", ".graphql", ".proto",
-    ".xml", ".plist", ".entitlements", ".gitignore", ".gitattributes",
-    ".npmrc", ".nvmrc", ".editorconfig", ".eslintrc", ".prettierrc",
-    ".png", ".svg", ".ico", ".jpg", ".webp", ".woff", ".woff2", ".ttf",
-    ".pdf", ".zip", ".tar", ".gz",
-}
-# Directories whose contents are noise even for a listing.
-LISTING_SKIP = {"node_modules", ".git", "dist", "build", "coverage", "target",
-                "__pycache__", ".next", "vendor", ".cache"}
-
-
-LITERAL_FILES = {"license", "licence", "copying", "notice", "authors",
-                 "contributors", "changelog", "readme", "makefile", "dockerfile",
-                 "procfile", "gemfile", "rakefile", "justfile", "brewfile",
-                 "vagrantfile", "jenkinsfile", "cmakelists.txt"}
-
-
 def _worth_name(name: str) -> bool:
     ext = os.path.splitext(name)[1].lower()
     if ext in BINARY_EXTS:
@@ -193,20 +181,6 @@ def _looks_generated_str(path: str) -> bool:
     except OSError:
         return False
     return any(m in head for m in ARTIFACT_MARKERS)
-
-
-def _worth_listing(p: Path) -> bool:
-    """Index every non-binary file. Exclusion, not allowlist.
-
-    A directory listing sees everything, so any allowlist is incomplete by
-    construction. eslist had .njk, .mts, .cts, CODEOWNERS, .c8rc - every one a
-    file a real question might name.
-    """
-    if p.suffix.lower() in BINARY_EXTS:
-        return False
-    if p.name in {".DS_Store"}:
-        return False
-    return True
 
 
 def _should_skip_dir(name: str, parent: Path) -> bool:
@@ -274,6 +248,57 @@ def _dir_looks_built(name: str, parent: Path) -> bool:
     return True
 
 
+# ------------------------------------------------------------------ gitignore
+
+def _gitignore_compile(lines: list[str]) -> list[tuple[re.Pattern[str], bool]]:
+    """Compile .gitignore lines into (pattern, directory-only) matchers.
+
+    Covers the subset that controls whether a checked-in file is source:
+    comments, trailing-slash directory rules, leading-slash anchoring, `**`
+    globs, and `*`/`?`. A leading `!` is skipped: honouring negation correctly
+    needs rule-order evaluation over directories, and guessing wrong in that
+    direction silently re-adds generated trees.
+    """
+    rules: list[tuple[re.Pattern[str], bool]] = []
+    for raw in lines:
+        line = raw.rstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.lstrip().startswith("!"):
+            continue
+        dir_only = line.endswith("/")
+        line = line.strip().rstrip("/")
+        anchored = line.startswith("/")
+        line = line.lstrip("/")
+        if not line:
+            continue
+        body = re.escape(line)
+        body = body.replace(r"\*\*/", "(?:.*/)?")
+        body = body.replace(r"\*\*", ".*")
+        body = body.replace(r"\*", "[^/]*")
+        body = body.replace(r"\?", "[^/]")
+        head = "^" if (anchored or "/" in line) else "(?:^|/)"
+        rules.append((re.compile(f"{head}{body}(?:/.*)?$"), dir_only))
+    return rules
+
+
+def _load_gitignore(root: str) -> list[tuple[re.Pattern[str], bool]]:
+    try:
+        text = Path(root, ".gitignore").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    return _gitignore_compile(text.splitlines())
+
+
+def _is_gitignored(rel: str, rules: list[tuple[re.Pattern[str], bool]], is_dir: bool) -> bool:
+    for pat, dir_only in rules:
+        if dir_only and not is_dir and "/" not in rel:
+            continue
+        if pat.search(rel):
+            return True
+    return False
+
+
 def _looks_generated(path: Path) -> bool:
     """Detect committed build output by content markers only.
 
@@ -289,13 +314,19 @@ def _looks_generated(path: Path) -> bool:
 
 
 def walk(root: str, max_files: int = 60_000) -> list[str]:
-    """Collect source files, skipping vendored and generated trees.
+    """Collect source files, skipping vendored, generated and ignored trees.
 
     Depth-first with an explicit stack, because a recursive glob on a 1 GB tree
     with deep `node_modules` nests far enough to blow the recursion limit.
+
+    `.gitignore` is consulted at the root: a file the project's own rules say is
+    not source should not be indexed, ranked, or counted. Directory-only rules
+    match the directory so the whole subtree is pruned.
     """
     out: list[str] = []
     stack = [root]
+    root_prefix = root.rstrip(os.sep) + os.sep
+    ignore_rules = _load_gitignore(root)
 
     while stack and len(out) < max_files:
         current = stack.pop()
@@ -309,11 +340,17 @@ def walk(root: str, max_files: int = 60_000) -> list[str]:
             # needs, and dir_list sees them. Only skip the VCS and tool caches.
             if e.name in {".git", ".hg", ".svn", ".DS_Store", ".sightline"}:
                 continue
+            rel = e.path[len(root_prefix):] if e.path.startswith(root_prefix) else e.name
+            rel = rel.replace(os.sep, "/")
             if e.is_dir(follow_symlinks=False):
                 if _should_skip_dir(e.name, Path(current)):
                     continue
+                if ignore_rules and _is_gitignored(rel, ignore_rules, is_dir=True):
+                    continue
                 stack.append(e.path)
             elif e.is_file(follow_symlinks=False):
+                if ignore_rules and _is_gitignored(rel, ignore_rules, is_dir=False):
+                    continue
                 ext = os.path.splitext(e.name)[1].lower()
                 known = extract.EXT_LANG.get(ext)
                 if known is None and not _worth_name(e.name):
@@ -424,6 +461,8 @@ def build(root: str, cache: Index | None = None, with_cochange: bool = True,
         root=root_s,
         files=files,
         ranks={k: round(v, 8) for k, v in ranks.items()},
+        built_from_commit=graph.head_commit(root_s),
+        edges={k: sorted(v) for k, v in g.edges.items() if v},
         stats={
             "extractor_version": EXTRACTOR_VERSION,
             "files": len(files),

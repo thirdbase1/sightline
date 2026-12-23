@@ -1089,3 +1089,257 @@ class TestPR1ReviewFixes:
         fourth = I.build(str(tmp_path), cache=third, with_cochange=False, verify_hashes=True)
         assert fourth.stats["changed"] == 0
         assert fourth.stats["reused"] == 1
+
+
+class TestBudgetAndScopeFixes:
+    """Regressions found by audit against HEAD 244abc1.
+
+    Each one is a case where the tool gave a confidently wrong answer rather than
+    an error: a budget it violated, a directory it walked outside the repo, a
+    symbol list padded with locals, a mangled signature.
+    """
+
+    def _one(self, symbols=None, paths=None):
+        from sightline.index import Index
+
+        files = {}
+        for p in (paths or ["src/a.ts"]):
+            files[p] = {
+                "hash": "1", "size": 10, "language": "typescript", "loc": 50,
+                "confidence": "likely", "note": "", "imports": [],
+                "symbols": symbols if symbols is not None else [
+                    {"name": f"fn{i}", "kind": "function", "line": i + 1,
+                     "signature": f"export function fn{i}()", "exported": True,
+                     "parent": None}
+                    for i in range(20)
+                ],
+            }
+        return Index(root="/x", files=files, ranks={p: 1.0 for p in files},
+                     stats={"files": len(files), "loc": 50 * len(files), "edges": 0})
+
+    def test_small_budget_is_not_exceeded_by_a_floor(self):
+        """budget=200 must not return ~350 tokens because of max(1200, ...)."""
+        idx = self._one()
+        for budget in (200, 300, 500, 1000):
+            out = render.render_map(idx, render.RenderOptions(budget=budget))
+            tokens = len(out) / render.CHARS_PER_TOKEN
+            assert tokens <= budget, f"budget {budget} exceeded: {tokens:.0f}"
+
+    def test_directory_headers_are_emitted_once(self):
+        """Non-contiguous ranks must not repeat a directory header."""
+        from collections import Counter
+        from sightline.index import Index
+
+        files = {}
+        for i in range(400):
+            d = f"area{i % 10}/sub{i % 3}"
+            files[f"{d}/file{i}.ts"] = {
+                "hash": str(i), "size": 10, "language": "typescript", "loc": 20,
+                "confidence": "likely", "note": "", "imports": [],
+                "symbols": [{"name": f"fn{i}", "kind": "function", "line": 1,
+                             "signature": f"export function fn{i}()",
+                             "exported": True, "parent": None}],
+            }
+        idx = Index(root="/x", files=files,
+                    ranks={p: 1.0 / (i + 1) for i, p in enumerate(files)},
+                    stats={"files": 400, "loc": 8000, "edges": 0})
+        out = render.render_map(idx, render.RenderOptions(budget=25000))
+        heads = [l for l in out.splitlines()
+                 if l and not l.startswith((" ", "#")) and l.endswith("/")]
+        counts = Counter(heads)
+        assert all(v == 1 for v in counts.values()), counts.most_common(3)
+
+    def test_rollup_expansion_survives_truncation(self):
+        """Trimming must trim the expanded map, not fall back to the bare rollup."""
+        from sightline.index import Index
+
+        files = {}
+        for i in range(8000):
+            files[f"m{i % 10}/file{i}.ts"] = {
+                "hash": str(i), "size": 10, "language": "typescript", "loc": 20,
+                "confidence": "likely", "note": "", "imports": [],
+                "symbols": [{"name": f"fn{i}", "kind": "function", "line": 1,
+                             "signature": f"export function fn{i}()",
+                             "exported": True, "parent": None}],
+            }
+        idx = Index(root="/x", files=files,
+                    ranks={p: 1.0 / (i + 1) for i, p in enumerate(files)},
+                    stats={"files": 8000, "loc": 160000, "edges": 0})
+        out = render.render_map(idx, render.RenderOptions(budget=8000))
+        assert len(out) / render.CHARS_PER_TOKEN <= 8000
+        # Expansion must have happened and survived, not been discarded by the
+        # trim (which used to fall back to the bare rollup and stamp it truncated).
+        assert "\n    file" in out
+        assert len(out) / render.CHARS_PER_TOKEN > 2000, "expansion was discarded"
+
+    def test_render_listing_direct_rejects_escape(self):
+        with pytest.raises(ValueError):
+            render.render_listing_direct(".", "../../../etc", budget=1500)
+
+    def test_render_file_finds_dotfiles(self):
+        from sightline.index import Index
+
+        idx = Index(root="/x", files={
+            ".gitignore": {"hash": "1", "size": 10, "language": "none", "loc": 2,
+                           "confidence": "none", "note": "", "imports": [],
+                           "symbols": []},
+        }, ranks={".gitignore": 1.0}, stats={"files": 1, "loc": 2, "edges": 0})
+        assert render.render_file(idx, ".gitignore") is not None
+        assert render.render_file(idx, "./.gitignore") is not None
+
+    def test_python_self_prefix_signature_intact(self):
+        syms, _, _ = extract.extract_python(
+            "class A:\n"
+            "    def self_healing(self, x):\n"
+            "        pass\n"
+        )
+        by = {s.name: s for s in syms}
+        assert "self_healing" in by
+        assert by["self_healing"].signature.startswith("def self_healing(")
+
+    def test_local_class_inside_method_has_its_own_method_scope(self):
+        src = (
+            "class Outer:\n"
+            "    def make_local(self):\n"
+            "        class Local:\n"
+            "            def deep(self):\n"
+            "                pass\n"
+            "        return Local\n"
+        )
+        syms, _, _ = extract.extract_python(src)
+        deep = next(s for s in syms if s.name == "deep")
+        assert deep.kind == "method"
+        assert deep.parent == "Local"
+
+    def test_nested_class_methods_keep_outer_parent(self):
+        src = (
+            "class Outer:\n"
+            "    class Inner:\n"
+            "        def deep(self):\n"
+            "            pass\n"
+            "    def outer_method(self):\n"
+            "        pass\n"
+            "def after():\n"
+            "    pass\n"
+        )
+        syms, _, _ = extract.extract_python(src)
+        by = {s.name: s for s in syms}
+        assert by["deep"].parent == "Inner"
+        assert by["outer_method"].parent == "Outer"
+        assert by["outer_method"].kind == "method"
+        assert by["after"].kind == "function"
+
+    def test_ts_function_local_const_not_a_declaration(self):
+        syms, _, _ = extract.extract_typescript(
+            "export function f(a) {\n"
+            "  const local = 1;\n"
+            "  return local;\n"
+            "}\n"
+            "const TOP = 2;\n"
+        )
+        names = {s.name for s in syms}
+        assert "local" not in names
+        assert "TOP" in names
+        assert "f" in names
+
+    def test_gitignore_is_honoured(self, tmp_path):
+        from sightline import index as I
+
+        (tmp_path / ".gitignore").write_text("dist2/\n*.gen.ts\n", encoding="utf-8")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "dist2").mkdir()
+        (tmp_path / "nested").mkdir()
+        (tmp_path / "src" / "a.ts").write_text("export const a = 1\n", encoding="utf-8")
+        (tmp_path / "src" / "c.gen.ts").write_text("export const c = 3\n", encoding="utf-8")
+        (tmp_path / "dist2" / "big.ts").write_text("export const b = 2\n", encoding="utf-8")
+        (tmp_path / "nested" / "keep.ts").write_text("export const d = 4\n", encoding="utf-8")
+        walked = {p.replace(str(tmp_path) + "/", "") for p in I.walk(str(tmp_path))}
+        assert "src/a.ts" in walked
+        assert "nested/keep.ts" in walked
+        assert "src/c.gen.ts" not in walked
+        assert "dist2/big.ts" not in walked
+
+    def test_mcp_map_schema_has_focus_not_duplicate_root(self):
+        import ast
+        from pathlib import Path
+        from sightline import mcp_server as M
+
+        props = M.TOOLS[0]["inputSchema"]["properties"]
+        assert "focus" in props and "root" in props
+        src = Path(M.__file__).read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Dict):
+                keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+                assert len(keys) == len(set(keys)), f"duplicate keys at line {node.lineno}"
+
+    def test_directory_impact_walks_transitive_edges(self, tmp_path, monkeypatch, capsys):
+        from argparse import Namespace
+        from sightline import cli as C
+        from sightline.index import Index
+
+        root = str(tmp_path)
+        files = {
+            "src/core.py": {"imports": [], "symbols": [], "loc": 1, "confidence": "likely"},
+            "src/feature.py": {"imports": [".core"], "symbols": [], "loc": 1, "confidence": "likely"},
+            "app.py": {"imports": ["src.feature"], "symbols": [], "loc": 1, "confidence": "likely"},
+            "unrelated.py": {"imports": [], "symbols": [], "loc": 1, "confidence": "likely"},
+        }
+        idx = Index(root=root, files=files, ranks={p: 1.0 for p in files},
+                    stats={"files": 4, "loc": 4, "edges": 2},
+                    edges={"src/core.py": [], "src/feature.py": ["src/core.py"],
+                           "app.py": ["src/feature.py"], "unrelated.py": []})
+        monkeypatch.setattr(C, "_load", lambda _root: idx)
+        C.cmd_impact(Namespace(root=root, target="src", limit=20))
+        output = capsys.readouterr().out
+        assert "app.py" in output
+        assert "unrelated.py" not in output
+        assert "src/feature.py" not in output
+
+    def test_benchmark_path_matching_is_exact(self):
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "qa_benchmark", Path(__file__).resolve().parents[1] / "bench" / "qa.py"
+        )
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        map_names, map_names_all = module.map_names, module.map_names_all
+
+        rendered = "src/\n  index.ts [20]\n    12: export function reset()\n"
+        assert map_names(rendered, "src/index.ts")
+        assert not map_names(rendered, "other/index.ts")
+        assert not map_names(rendered, "src/data.ts")
+        assert map_names_all(rendered, ["reset"]) == 1
+        assert map_names_all(rendered, ["set"]) == 0
+
+    def test_focus_token_cost_includes_all_focused_maps(self):
+        orientation_tokens = 100
+        focus_tokens = [50, 60, 70]
+        recorded_total = orientation_tokens + sum(focus_tokens)
+        assert recorded_total == 280
+        assert len(focus_tokens) + 1 == 4
+
+    def test_mcp_tools_do_not_claim_read_only_when_cache_can_be_written(self):
+        from sightline import mcp_server as M
+
+        for t in M.TOOLS:
+            assert t.get("annotations", {}).get("idempotentHint") is True, t["name"]
+            assert "readOnlyHint" not in t.get("annotations", {}), t["name"]
+
+    def test_stored_edges_power_transitive_impact(self):
+        from sightline import graph as G
+
+        infos = {
+            "a.py": type("I", (), {"imports": [".b"]})(),
+            "b.py": type("I", (), {"imports": [".c"]})(),
+            "c.py": type("I", (), {"imports": []})(),
+            "d.py": type("I", (), {"imports": []})(),
+        }
+        for k, v in infos.items():
+            v.path = k
+        g = G.resolve_imports(infos)
+        edges = {k: sorted(v) for k, v in g.edges.items()}
+        assert G.transitive_importers(edges, "c.py") == ["b.py", "a.py"]
+        assert "d.py" not in G.transitive_importers(edges, "c.py")

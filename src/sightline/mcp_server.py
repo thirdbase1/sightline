@@ -120,8 +120,9 @@ TOOLS: list[dict[str, Any]] = [
             "an unfamiliar repository, before grep. Measured at 3x fewer tokens than "
             "grep-and-read for the same questions. Start with budget 2000; if the "
             "output says it is 'showing directories', either raise the budget or use "
-            "root to focus on one area."
+            "focus to re-rank toward one area."
         ),
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -130,6 +131,12 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Repository root to operate on, if not the "
                                    "server's default. Absolute, or relative to it.",
                 },
+                "focus": {
+                    "type": "string",
+                    "description": "Optional subdirectory to focus ranking on, e.g. "
+                                   "'src/auth'. Re-ranks toward that area without "
+                                   "increasing the budget.",
+                },
                 "budget": {
                     "type": "integer",
                     "description": "Token budget for the output. 2000 for orientation, "
@@ -137,12 +144,6 @@ TOOLS: list[dict[str, Any]] = [
                     "default": 2000,
                     "minimum": 200,
                     "maximum": 200000,
-                },
-                "root": {
-                    "type": "string",
-                    "description": "Optional subdirectory to focus ranking on, e.g. "
-                                   "'src/auth'. Re-ranks toward that area without "
-                                   "increasing the budget.",
                 },
             },
             "additionalProperties": False,
@@ -157,6 +158,7 @@ TOOLS: list[dict[str, Any]] = [
             "than what the code does. 3x fewer tokens than a directory listing and it "
             "includes the symbol count per file."
         ),
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -192,6 +194,7 @@ TOOLS: list[dict[str, Any]] = [
             "when you only need its API surface. Costs about 40 tokens per file "
             "versus 13,000 to read a 50 KB file."
         ),
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -204,7 +207,6 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Repository root to operate on, if not the "
                                    "server's default. Absolute, or relative to it.",
                 },
-
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -219,6 +221,7 @@ TOOLS: list[dict[str, Any]] = [
             "and want its location; use grep instead when you are searching for a "
             "string literal or a usage."
         ),
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -239,7 +242,6 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Repository root to operate on, if not the "
                                    "server's default. Absolute, or relative to it.",
                 },
-
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -253,6 +255,7 @@ TOOLS: list[dict[str, Any]] = [
             "shared function to see the blast radius, in one call instead of a grep "
             "plus a read per hit."
         ),
+        "annotations": {"idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -272,7 +275,6 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Repository root to operate on, if not the "
                                    "server's default. Absolute, or relative to it.",
                 },
-
             },
             "required": ["symbol"],
             "additionalProperties": False,
@@ -284,12 +286,12 @@ TOOLS: list[dict[str, Any]] = [
 # ------------------------------------------------------------------ tool impls
 
 def _tool_map(args: dict) -> dict:
-    from sightline import index as I, render as R
+    from sightline import render as R
 
     root = _resolve_root(args.get("root"))
     note = _cold_start_note(root)
     idx = _get_index(root)
-    focus = [args["root"]] if args.get("root") else None
+    focus = [args["focus"]] if args.get("focus") else None
     out = R.render_map(idx, R.RenderOptions(
         budget=int(args.get("budget", 2000)), focus=focus,
     ))
@@ -301,7 +303,10 @@ def _tool_list(args: dict) -> dict:
 
     path = args.get("path", ".") or "."
     root = _resolve_root(args.get("root"))
-    out = R.render_listing_direct(str(root), path, budget=int(args.get("budget", 4000)))
+    try:
+        out = R.render_listing_direct(str(root), path, budget=int(args.get("budget", 4000)))
+    except ValueError as e:
+        return _err(f"{e}. Use a path inside the repository root.")
     return _ok(out)
 
 
@@ -357,17 +362,24 @@ def _tool_callers(args: dict) -> dict:
         return _ok(f"no file defines {symbol!r}. "
                    f"Use sightline_find to check the name.")
 
-    class _Info:
-        def __init__(self, p, imps):
-            self.path = p
-            self.imports = imps
+    reverse: dict[str, list[str]] = {}
+    if idx.edges:
+        for src, dsts in idx.edges.items():
+            for dst in dsts:
+                reverse.setdefault(dst, []).append(src)
+    else:
+        class _Info:
+            def __init__(self, p, imps):
+                self.path = p
+                self.imports = imps
 
-    infos = {p: _Info(p, m["imports"]) for p, m in idx.files.items()}
-    g = G.resolve_imports(infos, roots=[str(root)])
+        infos = {p: _Info(p, m["imports"]) for p, m in idx.files.items()}
+        g = G.resolve_imports(infos, roots=[str(root)])
+        reverse = {k: sorted(v) for k, v in g.reverse.items()}
 
     lines = []
     for path in defining[:5]:
-        importers = sorted(g.reverse.get(path, ()), key=lambda x: -idx.ranks.get(x, 0))
+        importers = sorted(reverse.get(path, ()), key=lambda x: -idx.ranks.get(x, 0))
         lines.append(f"{symbol} defined in {path} [{idx.files[path]['confidence']}]")
         lines.append(f"  imported by {len(importers)} file(s):")
         for p in importers[: int(args.get("limit", 20))]:
