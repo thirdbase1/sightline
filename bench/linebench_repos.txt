@@ -1,0 +1,6 @@
+# Repositories for exploratory line-level retrieval.
+# Clone each with full history (do not use --depth 1).
+# The benchmark reports its own eligible-commit count; source-only churn is skipped.
+psf/black
+pallets/flask
+psf/requests

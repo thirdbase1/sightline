@@ -101,3 +101,25 @@ no commit changes a declaration header — commits change bodies.
 - One run, 8 commits, one repo. Enough to falsify the old claim, not enough to
   rank improvements. It needs 100+ commits and 5 repos before any new number is
   quoted.
+
+## Opt-in region context experiment
+
+`RenderOptions.region_lines` (default `0`, preserving the compact map) appends
+up to that many source lines after an extracted declaration header. This is an
+explicitly heuristic region: it is not a parser-derived AST boundary. It stays
+inside the repository root, and `lines.emitted_spans` counts those lines in the
+efficiency denominator.
+
+Run the full-history comparison with:
+
+```bash
+python bench/linebench.py --repo /path/to/full-history-repo \
+  --commits 20 --budgets 2000,8000,25000 --regions 0,4,12
+```
+
+The candidate repos are listed in `bench/linebench_repos.txt`. A small run on
+20 commits each from `psf/requests`, `pallets/flask`, and `psf/black` showed
+higher line recall from region context at 8k and 25k, but context efficiency did
+not generally rise, and 2k-token runs got worse. That is not enough evidence to
+switch the default map. The compact map remains the default until a broader
+run shows a repeatable gain at the relevant budgets.
