@@ -1,3 +1,5 @@
+> **Historical results.** The original benchmark compared child line numbers with parent source. See [the corrected parent-side evaluation](LOCATE.md) for current results. The two sets of scores are not directly comparable.
+
 # The benchmark I was running measured the wrong thing
 
 ## The finding

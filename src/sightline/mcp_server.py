@@ -8,10 +8,10 @@ Protocol: MCP 2026-07-28, JSON-RPC 2.0, newline-delimited over stdio.
 
     python3 -m sightline.mcp_server --root /path/to/repo
 
-Register with any MCP client as a stdio server; see mcp.json.example.
+Register with an MCP client as a stdio server (see README.md).
 
 The tool set is deliberately small. An agent picks tools by reading short
-descriptions, so five well-named tools with precise schemas beat fifteen
+descriptions, so well-named tools with precise schemas beat many
 overlapping ones. Every description states *when to reach for it*, because that is
 the decision an agent actually gets wrong.
 """
@@ -73,6 +73,8 @@ def _get_index(root: Path):
     cache_path = root / ".sightline" / "index.json"
 
     cached = I.Index.load(cache_path)
+    if cached is not None and Path(cached.root).resolve() != root.resolve():
+        cached = None
     if cached is not None and cached.stats.get("extractor_version") == I.EXTRACTOR_VERSION:
         # Trust the saved index. Set CODEMAP_REFRESH=1 to force a re-walk.
         import os
@@ -117,8 +119,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "A token-budgeted structural map of the whole repository: directories, "
             "files, and their declarations, ranked by importance. Call this FIRST in "
-            "an unfamiliar repository, before grep. Measured at 3x fewer tokens than "
-            "grep-and-read for the same questions. Start with budget 2000; if the "
+            "an unfamiliar repository. For a specific task use sightline_locate. "
+            "Start with budget 2000. If the "
             "output says it is 'showing directories', either raise the budget or use "
             "focus to re-rank toward one area."
         ),
@@ -209,6 +211,28 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sightline_locate",
+        "title": "Locate code for a task",
+        "description": (
+            "Given a task, identifier or error message, rank matching source excerpts "
+            "with file paths and line numbers. Use to find likely edit sites inside "
+            "function bodies. Lexical search over indexed source files, with a bounded scan."
+        ),
+        "annotations": {"idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "scope": {"type": "string", "description": "Relative file or directory."},
+                "root": {"type": "string", "description": "Repository root."},
+                "budget": {"type": "integer", "minimum": 200, "maximum": 200000,
+                           "default": 2000},
+            },
+            "required": ["query"],
             "additionalProperties": False,
         },
     },
@@ -321,6 +345,18 @@ def _tool_file(args: dict) -> dict:
     return _ok(out)
 
 
+def _tool_locate(args: dict) -> dict:
+    from sightline.locate import locate
+
+    root = _resolve_root(args.get("root"))
+    try:
+        result = locate(_get_index(root), args.get("query"), args.get("budget", 2000),
+                        args.get("scope", ""))
+    except ValueError as exc:
+        return _err(str(exc))
+    return _ok(result.text)
+
+
 def _tool_find(args: dict) -> dict:
     import re
 
@@ -392,6 +428,7 @@ HANDLERS = {
     "sightline_list": _tool_list,
     "sightline_file": _tool_file,
     "sightline_find": _tool_find,
+    "sightline_locate": _tool_locate,
     "sightline_callers": _tool_callers,
 }
 

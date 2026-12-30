@@ -4,6 +4,7 @@
     sightline map    [--budget 8000] [--focus src/auth]
     sightline file   <path>
     sightline find   <query>
+    sightline locate <task> [--scope src] [--budget 2000]
     sightline callers <symbol>
     sightline stats
 """
@@ -156,6 +157,18 @@ def _strip_kind(sig: str) -> str:
                 sig = sig[len(pre):]
                 changed = True
     return sig
+
+
+def cmd_locate(args) -> int:
+    from .locate import locate
+
+    try:
+        result = locate(_load(args.root), args.query, args.budget, args.scope)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    print(result.text, end="")
+    return 0
 
 
 def cmd_find(args) -> int:
@@ -334,6 +347,7 @@ def cmd_actions(args) -> int:
             "map": "token-budgeted structural map of the repository",
             "list": "complete inventory of one directory",
             "file": "declarations in one file, with signatures",
+            "locate": "rank numbered source excerpts for a task or error message",
             "find": "declarations matching a name or signature",
             "callers": "files importing the file that defines a symbol",
             "impact": "transitive importers of a file or directory",
@@ -388,6 +402,12 @@ def main(argv: list[str] | None = None) -> int:
     f = add_root(sub.add_parser("file", help="full symbols for one file"))
     f.add_argument("path")
     f.set_defaults(func=cmd_file)
+
+    loc = add_root(sub.add_parser("locate", help="rank source excerpts for a task"))
+    loc.add_argument("query", help="task, error message or identifiers")
+    loc.add_argument("--budget", type=int, default=2000)
+    loc.add_argument("--scope", default="", help="restrict to this file or directory")
+    loc.set_defaults(func=cmd_locate)
 
     d = add_root(sub.add_parser("find", help="search symbols by name"))
     d.add_argument("query")

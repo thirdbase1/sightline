@@ -124,14 +124,17 @@ def emitted_spans(map_text: str) -> list[Span]:
     directory = ""
 
     dir_re = re.compile(r"^([^\s#].*)/$")             # "tests/" at column 0
-    file_re = re.compile(r"^ {2}(\S+\.\w+) \[(\d+)\]$")  # "  util.py [356]"
+    file_re = re.compile(r"^ {2}(\S.*\.\w+) \[(\d+)\]$")  # "  util.py [356]"
     decl_re = re.compile(r"^ {4}(\d+): ")             # declaration header
     region_re = re.compile(r"^ {6}(\d+): ")            # opt-in body context
 
     for line in map_text.split("\n"):
         m = dir_re.match(line)
         if m:
+            current_file = None
             directory = m.group(1).rstrip("/")
+            if directory == ".":
+                directory = ""
             continue
         m = file_re.match(line)
         if m:
